@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yepgo-cli"
+version = "0.1.0"
+description = "Ultra-lightweight, zero-dependency AI coding CLI agent in pure Python 3.12+ standard library."
+readme = "README.md"
+license = {text = "MIT"}
+authors = [{name = "OpenZao"}]
+requires-python = ">=3.12"
+dependencies = []
+keywords = [
+    "ai-agent",
+    "coding-agent",
+    "cli",
+    "llm",
+    "prompt-caching",
+    "zero-dependency",
+    "deepseek",
+    "openai",
+    "anthropic",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/OpenZao/yepgo-cli"
+Repository = "https://github.com/OpenZao/yepgo-cli"
+Issues = "https://github.com/OpenZao/yepgo-cli/issues"
+
+[project.scripts]
+yepgo = "amani_cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+packages = ["yepgo_core"]
+py-modules = [
+    "amani_cli",
+    "base",
+    "coding_workspace_paths",
+    "model_capabilities",
+    "model_protocol",
+    "yepgo_changes",
+    "yepgo_commands",
+    "yepgo_live",
+    "yepgo_menu",
+    "yepgo_providers",
+    "yepgo_run",
+    "yepgo_session",
+    "yepgo_terminal",
+]
