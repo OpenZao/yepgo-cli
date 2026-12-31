@@ -1,21 +1,17 @@
 """Self-contained sandboxed project tools with file read cache and write deduplication."""
 from __future__ import annotations
 
-import ast
-from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
 import posixpath
 import re
-import shutil
 import threading
 import time
 from typing import Any, Callable
-import uuid
 
 from .policy import PolicyDenied, SubdirInstructionTracker, enforce_tool_policy
-from .tools_ops import ShellManager, code_symbols, find_references, repo_map, search_literal
+from .tools_ops import ShellManager, code_symbols, find_references, glob_match, repo_map, search_literal
 from .tools_registry import CURRENT_CALL_ID
 
 FILE_LIMIT = 2 * 1024 * 1024
@@ -32,13 +28,9 @@ READ_ONLY_TOOL_NAMES = frozenset({
 
 def _is_link(path: Path) -> bool:
     try:
-        if path.is_symlink():
-            return True
-        if os.name == "nt" and path.exists():
-            return bool(os.lstat(path).st_file_attributes & 0x400)
+        return path.is_symlink() or (os.name == "nt" and path.exists() and bool(os.lstat(path).st_file_attributes & 0x400))
     except OSError:
         return True
-    return False
 
 
 def safe_project_path(root: Path, rel: str) -> Path:
@@ -62,9 +54,23 @@ def safe_project_path(root: Path, rel: str) -> Path:
     return resolved
 
 
+def iter_project_files(root: Path, limit: int = 5000) -> list[str]:
+    found: list[str] = []
+    for dirpath, dirs, files in os.walk(root, followlinks=False):
+        here = Path(dirpath)
+        dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS and not _is_link(here / d))
+        for fn in sorted(files):
+            if fn.startswith((".yepgo-", ".amani-")) or _is_link(here / fn):
+                continue
+            found.append((here / fn).relative_to(root).as_posix())
+            if len(found) >= limit:
+                return found
+    return found
+
+
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".yepgo-{uuid.uuid4().hex}")
+    tmp = path.with_name(f".yepgo-{os.urandom(16).hex()}")
     try:
         tmp.write_bytes(data)
         for attempt in range(5):
@@ -234,6 +240,7 @@ def _apply_unified_patch(root: Path, patch_text: str) -> list[tuple[str, bytes |
 def _syntax_diag(rel: str, text: str) -> list[dict[str, Any]]:
     suffix = Path(rel).suffix.lower()
     if suffix == ".py":
+        import ast
         try:
             ast.parse(text, filename=rel)
         except SyntaxError as exc:
@@ -268,7 +275,7 @@ class CoreToolkit:
         self.subdir_rules = SubdirInstructionTracker(self.root)
         self.changed_files: list[str] = []
         self._shells = ShellManager(self.root, self.read_cache.invalidate)
-        self._rg = shutil.which("rg")
+        self._rg: str | None | bool = False
 
     def extended_schemas(self) -> list[dict[str, Any]]:
         def _s(name: str, desc: str, *req: str) -> dict[str, Any]:
@@ -300,20 +307,7 @@ class CoreToolkit:
         return [*read_ext, *(edit_ext if self.mode == "edit" else [])]
 
     def _iter_files(self, limit: int = 5000) -> list[str]:
-        found: list[str] = []
-        for dirpath, dirs, files in os.walk(self.root, followlinks=False):
-            here = Path(dirpath)
-            dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS and not _is_link(here / d))
-            for fn in sorted(files):
-                if fn.startswith(".yepgo-") or fn.startswith(".amani-"):
-                    continue
-                p = here / fn
-                if _is_link(p):
-                    continue
-                found.append(p.relative_to(self.root).as_posix())
-                if len(found) >= limit:
-                    return found
-        return found
+        return iter_project_files(self.root, limit)
 
     def _record_changed(self, rel: str) -> None:
         if rel not in self.changed_files:
@@ -354,8 +348,7 @@ class CoreToolkit:
             pat = str(args.get("pattern") or "*").strip()
             if not pat or len(pat) > 160:
                 raise ValueError("无效的 glob 模式")
-            bare = pat[3:] if pat.startswith("**/") else None
-            matched = [f for f in self._iter_files() if fnmatchcase(f, pat) or (bare is not None and fnmatchcase(f, bare))]
+            matched = [f for f in self._iter_files() if glob_match(f, pat)]
             out: dict[str, Any] = {"files": matched[:200]}
             if len(matched) > 200:
                 out.update(total=len(matched), truncated=True)
@@ -405,6 +398,9 @@ class CoreToolkit:
             glob_pat = str(args.get("glob") or "*").strip() or "*"
             if not query.strip() or len(query) > 200 or "\n" in query:
                 raise ValueError("请输入 1–200 字符的单行搜索词")
+            if self._rg is False:
+                import shutil
+                self._rg = shutil.which("rg")
             return search_literal(self.root, self._rg, self._iter_files, query, glob_pat, FILE_LIMIT)
 
         if name == "code_symbols":

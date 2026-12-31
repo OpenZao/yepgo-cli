@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from fnmatch import fnmatchcase
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,24 +14,20 @@ class PolicyDenied(PermissionError):
     """Raised when a tool call is blocked by project permissions or safety redlines."""
 
 
+# Raw patterns compile on first shell use via re's cache, keeping CLI startup free of regex compilation.
 _DENY_SHELL_PATTERNS = (
-    re.compile(r"\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/|\*|[a-z]:\\)", re.I),
-    re.compile(r"\bformat\s+[a-z]:", re.I),
-    re.compile(r"\bshutdown\b|\bmkfs\b", re.I),
-    re.compile(r"\bdel(?:\.exe)?(?:\s+|(?=/))/[sqf]+.*[a-z]:\\", re.I),
-    re.compile(r"\bremove-item\b.*-recurse.*([a-z]:\\|/)", re.I),
-    re.compile(r"\b(?:powershell|pwsh)(?:\.exe)?\b.*\s-(?:e|ec|en|enc|encodedcommand)\b", re.I),
-    re.compile(r"\b(?:invoke-expression|iex)\b", re.I),
-    re.compile(r"\b(?:curl|wget|irm|invoke-restmethod)\b[^|\r\n]*\|\s*(?:sh|bash|zsh|iex|invoke-expression|powershell|pwsh)\b", re.I),
-    re.compile(r"\b(?:python|python3|py|node)(?:\.exe)?\b.*\s-(?:c|e)\b.*(?:shutil\.rmtree|os\.remove|os\.unlink|fs\.rmsync)", re.I),
+    r"\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/|\*|[a-z]:\\)",
+    r"\bformat\s+[a-z]:",
+    r"\bshutdown\b|\bmkfs\b",
+    r"\bdel(?:\.exe)?(?:\s+|(?=/))/[sqf]+.*[a-z]:\\",
+    r"\bremove-item\b.*-recurse.*([a-z]:\\|/)",
+    r"\b(?:powershell|pwsh)(?:\.exe)?\b.*\s-(?:e|ec|en|enc|encodedcommand)\b",
+    r"\b(?:invoke-expression|iex)\b",
+    r"\b(?:curl|wget|irm|invoke-restmethod)\b[^|\r\n]*\|\s*(?:sh|bash|zsh|iex|invoke-expression|powershell|pwsh)\b",
+    r"\b(?:python|python3|py|node)(?:\.exe)?\b.*\s-(?:c|e)\b.*(?:shutil\.rmtree|os\.remove|os\.unlink|fs\.rmsync)",
 )
 
-_HIGH_RISK_SHELL_PATTERNS = (
-    re.compile(r"\bgit\s+push\b", re.I),
-    re.compile(r"\bgit\s+reset\s+--hard\b", re.I),
-    re.compile(r"\brm\s+-rf\b", re.I),
-    re.compile(r"\bdrop\s+table\b", re.I),
-)
+_HIGH_RISK_SHELL_PATTERNS = (r"\bgit\s+push\b", r"\bgit\s+reset\s+--hard\b", r"\brm\s+-rf\b", r"\bdrop\s+table\b")
 
 
 def _is_recursive_delete(command: str) -> bool:
@@ -58,9 +53,9 @@ def classify_shell_command(command: str) -> str:
     cmd = str(command or "").strip()
     if not cmd:
         return "deny"
-    if _is_recursive_delete(cmd) or any(p.search(cmd) for p in _DENY_SHELL_PATTERNS):
+    if _is_recursive_delete(cmd) or any(re.search(p, cmd, re.I) for p in _DENY_SHELL_PATTERNS):
         return "deny"
-    if any(p.search(cmd) for p in _HIGH_RISK_SHELL_PATTERNS):
+    if any(re.search(p, cmd, re.I) for p in _HIGH_RISK_SHELL_PATTERNS):
         return "high_risk"
     if cmd in {"python --version", "git status"}:
         return "allow"
@@ -154,6 +149,7 @@ def match_permission_rules(rules: list[dict[str, Any]], tool: str, args: dict[st
 def load_project_permission_rules(project_dir: Path, *, rules_dir: Path | None = None) -> list[dict[str, Any]]:
     rules: list[dict[str, Any]] = []
     if rules_dir is not None:
+        import hashlib
         key = hashlib.sha256(os.path.normcase(os.path.normpath(str(project_dir.resolve()))).encode()).hexdigest()[:32]
         path = rules_dir / f"{key}.json"
         if path.is_file() and not path.is_symlink():

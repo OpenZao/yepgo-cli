@@ -1,10 +1,12 @@
-"""Messages and Responses wire formats for the built-in model loop."""
+"""Messages and Responses wire formats and provider model catalogs for the built-in model loop."""
 from io import BytesIO
 import json
 from urllib.parse import urlsplit
 from urllib.request import Request
 
-from base import dumps
+
+def dumps(value):
+    return json.dumps(value, ensure_ascii=False)
 
 
 def endpoint(base):
@@ -26,6 +28,61 @@ def catalog_request(base, key):
     suffix = "/chat/completions" if url.endswith("/chat/completions") else "/" + url.split("/")[-1]
     auth = claude_headers(key) if suffix == "/messages" else {"Authorization": "Bearer " + key}
     return Request(url.removesuffix(suffix) + "/models", headers={**auth, "Accept": "application/json"})
+
+
+def advertised(item):
+    def nested(key):
+        return item[key] if isinstance(item.get(key), dict) else {}
+    limit, top, caps = nested("limit"), nested("top_provider"), nested("capabilities")
+    out = {}
+    for name, options in (
+        ("context", (top.get("context_length"), item.get("context_length"), item.get("context_window"),
+                     item.get("max_context_length"), item.get("max_model_len"), limit.get("context"))),
+        ("input", (item.get("max_input_tokens"), item.get("inputTokenLimit"), limit.get("input"))),
+        ("output", (top.get("max_completion_tokens"), item.get("max_output_tokens"), item.get("max_completion_tokens"),
+                    item.get("outputTokenLimit"), limit.get("output"))),
+    ):
+        value = next((v for v in options if type(v) is int and (1 if name == "output" else 1024) <= v <= 100_000_000), None)
+        if value:
+            out[name] = value
+    for name, keys in (("tools", ("tool_call", "supports_tools", "tools", "supports_function_calling")),
+                       ("reasoning", ("reasoning", "supports_reasoning"))):
+        for source in (item, caps):
+            value = next((source[k] for k in keys if type(source.get(k)) is bool), None)
+            if value is not None:
+                out[name] = value
+                break
+    return out
+
+
+def fetch(base, key):
+    import urllib.error
+    import urllib.request
+    from yepgo_core.transport import _NoRedirect, shared_ssl_context
+
+    request = catalog_request(base, key)
+    try:
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=shared_ssl_context()), _NoRedirect())
+        with opener.open(request, timeout=10) as response:
+            payload = response.read(2_000_001)
+        if len(payload) > 2_000_000:
+            raise ValueError("模型目录超出读取上限")
+        items = json.loads(payload)
+    except urllib.error.HTTPError as exc:
+        tip = "请核对 API Key" if exc.code in (401, 403) else "请核对 Base URL 和 /models 接口"
+        raise ValueError(f"模型目录返回 HTTP {exc.code}，{tip}") from exc
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("无法读取模型目录，请检查 API 地址和网络") from exc
+    rows = items.get("data") if isinstance(items, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("供应商没有返回 OpenAI 兼容的模型目录")
+    models = {r["id"]: advertised(r) for r in rows if isinstance(r, dict)
+              and isinstance(r.get("id"), str) and 0 < len(r["id"]) <= 200}
+    if not models:
+        raise ValueError("该密钥未返回可用模型")
+    if len(models) > 3000:
+        raise ValueError("模型目录超出读取上限")
+    return models
 
 
 def parts(text, claude):

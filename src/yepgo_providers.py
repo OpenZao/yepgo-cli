@@ -1,11 +1,7 @@
 """Standalone API routes. A provider only reads its own credential."""
-from typing import NamedTuple
+from collections import namedtuple
 
-
-class Provider(NamedTuple):
-    label: str
-    url: str
-    key_env: str
+Provider = namedtuple("Provider", "label url key_env")
 
 
 def valid_key_format(key):

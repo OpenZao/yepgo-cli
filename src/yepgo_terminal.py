@@ -97,7 +97,7 @@ def _model(provider, key, green):
         if choice == "/key":
             return choice
         if not choice:
-            from model_capabilities import fetch
+            from model_protocol import fetch
             models = []
             try:
                 models = sorted(m for m in fetch(provider.url, key) if m.isprintable())
@@ -127,49 +127,6 @@ def _model(provider, key, green):
         for i, name in matches[:12]:
             print(f"  {green(str(i).rjust(3))}  {name}")
         print(f"  显示 {min(12, len(matches))}/{len(matches)} 项。输入编号、模型 ID 或 ?关键词 筛选。")
-
-
-def _status(row):
-    if row["status"] == "driver_missing":
-        return "需要 Playwright 和 Node.js"
-    if row["status"] == "login_required":
-        return "请在桌面版重新授权"
-    if not row["models"]:
-        return "暂无可用模型"
-    return f'{len(row["models"])} 个模型' + (" · 仅 plan" if row.get("plan_only") else "")
-
-
-def list_subscriptions(rows, green=str, *, compact=False):
-    if not rows:
-        print("  未发现本机已登记的订阅账号。")
-    for i, row in enumerate(rows, 1):
-        name = row["label"] if row["label"] == row["id"] else f'{row["label"]}  ({row["id"]})'
-        print(f"  {green(str(i).zfill(2))}   {name}   ·   {_status(row)}")
-        if not compact:
-            for m in row["models"]:
-                print("       " + m["id"])
-
-
-def _pick(items, green, *, models=False):
-    matches = list(enumerate(items, 1))
-    while True:
-        if models:
-            for i, m in matches[:12]:
-                print(f"  {green(str(i).rjust(3))}  {m['id']}")
-            print(f"  显示 {min(12, len(matches))}/{len(matches)} 项。输入编号、模型 ID 或 ?关键词，回车返回。")
-        else:
-            print("  输入订阅账号编号或 ID，回车返回。")
-        name = read_choice(green)
-        if not name:
-            return None
-        if models and name.startswith("?"):
-            term = name[1:].casefold()
-            matches = [(i, m) for i, m in enumerate(items, 1) if term in (m["id"] + " " + m["label"]).casefold()]
-            continue
-        for i, item in enumerate(items, 1):
-            if name in (str(i), f"{i:02}", item["id"]):
-                return item
-        print("  请选择列表中的一项。")
 
 
 def _task(args, label, model, green, run_task, *, api=None, plan_only=False):
@@ -210,28 +167,6 @@ def _task(args, label, model, green, run_task, *, api=None, plan_only=False):
         args.dialogue.close()
 
 
-def _subscription(args, green, run_task):
-    from yepgo_run import subscription_catalog
-
-    print("\n  正在读取本机订阅…")
-    rows = subscription_catalog(args.desktop_data)
-    while rows:
-        list_subscriptions(rows, green, compact=True)
-        row = _pick(rows, green)
-        if not row:
-            return
-        if not row["models"]:
-            print("  " + _status(row))
-            continue
-        if row.get("plan_only") and args.mode != "plan":
-            print("  此账号仅支持 plan 模式，已切换为只读。")
-            args.mode = "plan"
-        while model := _pick(row["models"], green, models=True):
-            args.subscription, args.subscription_revision = row["id"], row["revision"]
-            _task(args, row["label"], model["id"], green, run_task, plan_only=row.get("plan_only"))
-    print("  未发现本机已登记的订阅账号。")
-
-
 def _api(provider, args, green, run_task):
     print(f"\n  {green(provider.label)}   {provider.url}")
     if provider is PROVIDERS["openai"]:
@@ -265,7 +200,8 @@ def connect(args, run_task):
                 provider = "subscriptions" if page == "/subscriptions" else _select(green)
                 if provider == "subscriptions":
                     try:
-                        result = _subscription(args, green, run_task)
+                        from yepgo_run import desktop_module
+                        result = desktop_module().pick_subscription(args, green, run_task)
                     except (OSError, ValueError) as exc:
                         print(f"  {exc}", file=sys.stderr)
                         result = None

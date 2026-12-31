@@ -1,15 +1,36 @@
 """Search, symbol outlining, references, repo map, and background shell management for CoreToolkit."""
 from __future__ import annotations
 
-import ast
 from fnmatch import fnmatchcase
 import os
 from pathlib import Path
 import re
-import subprocess
 import threading
-from typing import Any, Callable
-import uuid
+from typing import Any, Callable, Iterator
+
+
+def glob_match(rel: str, pattern: str) -> bool:
+    return fnmatchcase(rel, pattern) or (pattern.startswith("**/") and fnmatchcase(rel, pattern[3:]))
+
+
+def _scan_lines(root: Path, iter_files: Callable[[], list[str]], glob_pat: str, file_limit: int) -> Iterator[tuple[str, int, str]]:
+    for rel in iter_files():
+        if not glob_match(rel, glob_pat):
+            continue
+        try:
+            raw = (root / rel).read_bytes()
+            if b"\x00" in raw or len(raw) > file_limit:
+                continue
+            lines = raw.decode("utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for idx, line in enumerate(lines, 1):
+            yield rel, idx, line
+
+
+def _snippet(line: str, query: str) -> str:
+    pos = line.find(query)
+    return line[max(0, pos - 60): pos + 180] if pos >= 0 else line[:180]
 
 
 def search_literal(
@@ -21,6 +42,7 @@ def search_literal(
     file_limit: int,
 ) -> dict[str, Any]:
     if rg_path and not glob_pat.startswith("-"):
+        import subprocess
         cmd = [
             rg_path, "--hidden", "--line-number", "--no-heading", "--color", "never",
             "--fixed-strings", "--max-count", "51", "--glob", "!.git/**", "--glob", "!.yepgo-*",
@@ -38,40 +60,20 @@ def search_literal(
                 matches = []
                 for row in proc.stdout.splitlines():
                     parts = row.split(":", 2)
-                    if len(parts) != 3:
+                    if len(parts) != 3 or not (parts[1].isascii() and parts[1].isdigit()):
                         continue
-                    rel = Path(parts[0]).as_posix()
-                    try:
-                        lineno = int(parts[1])
-                    except ValueError:
-                        continue
-                    line = parts[2]
-                    pos = line.find(query)
-                    snip = line[max(0, pos - 60) : pos + 180] if pos >= 0 else line[:180]
-                    matches.append({"path": rel, "line": lineno, "text": snip})
+                    matches.append({"path": Path(parts[0]).as_posix(), "line": int(parts[1]), "text": _snippet(parts[2], query)})
                     if len(matches) >= 50:
                         return {"matches": matches, "truncated": True}
                 return {"matches": matches}
         except (OSError, subprocess.SubprocessError):
             pass
-    bare_glob = glob_pat[3:] if glob_pat.startswith("**/") else None
     matches = []
-    for rel in iter_files():
-        if not (fnmatchcase(rel, glob_pat) or (bare_glob is not None and fnmatchcase(rel, bare_glob))):
-            continue
-        try:
-            raw = (root / rel).read_bytes()
-            if b"\x00" in raw or len(raw) > file_limit:
-                continue
-            lines = raw.decode("utf-8").splitlines()
-        except (OSError, UnicodeDecodeError):
-            continue
-        for idx, line in enumerate(lines, 1):
-            pos = line.find(query)
-            if pos >= 0:
-                matches.append({"path": rel, "line": idx, "text": line[max(0, pos - 60) : pos + 180]})
-                if len(matches) >= 50:
-                    return {"matches": matches, "truncated": True}
+    for rel, idx, line in _scan_lines(root, iter_files, glob_pat, file_limit):
+        if query in line:
+            matches.append({"path": rel, "line": idx, "text": _snippet(line, query)})
+            if len(matches) >= 50:
+                return {"matches": matches, "truncated": True}
     return {"matches": matches}
 
 
@@ -89,6 +91,7 @@ def code_symbols(target: Path, rel: str) -> dict[str, Any]:
     text = target.read_text(encoding="utf-8", errors="replace")
     symbols: list[dict[str, Any]] = []
     if target.suffix.lower() == ".py":
+        import ast
         try:
             tree = ast.parse(text, filename=rel)
         except SyntaxError as exc:
@@ -105,14 +108,8 @@ def code_symbols(target: Path, rel: str) -> dict[str, Any]:
         return {"path": rel, "symbols": symbols[:200]}
     for lineno, line in enumerate(text.splitlines(), 1):
         m = _JS_SYM_RE.match(line)
-        if not m:
-            continue
-        if m.group(2):
-            symbols.append({"name": m.group(2), "kind": m.group(1), "line": lineno})
-        elif m.group(4):
-            symbols.append({"name": m.group(4), "kind": "function", "line": lineno})
-        elif m.group(5):
-            symbols.append({"name": m.group(5), "kind": "function", "line": lineno})
+        if m and (name := m.group(2) or m.group(4) or m.group(5)):
+            symbols.append({"name": name, "kind": m.group(1) if m.group(2) else "function", "line": lineno})
     return {"path": rel, "symbols": symbols[:200]}
 
 
@@ -124,23 +121,12 @@ def find_references(
     file_limit: int,
 ) -> dict[str, Any]:
     word_re = re.compile(r"\b" + re.escape(symbol) + r"\b")
-    bare_glob = glob_pat[3:] if glob_pat.startswith("**/") else None
     refs = []
-    for rel in iter_files():
-        if not (fnmatchcase(rel, glob_pat) or (bare_glob is not None and fnmatchcase(rel, bare_glob))):
-            continue
-        try:
-            raw = (root / rel).read_bytes()
-            if b"\x00" in raw or len(raw) > file_limit:
-                continue
-            lines = raw.decode("utf-8").splitlines()
-        except (OSError, UnicodeDecodeError):
-            continue
-        for idx, line in enumerate(lines, 1):
-            if word_re.search(line):
-                refs.append({"path": rel, "line": idx, "text": line.strip()[:160]})
-                if len(refs) >= 80:
-                    return {"symbol": symbol, "references": refs, "truncated": True}
+    for rel, idx, line in _scan_lines(root, iter_files, glob_pat, file_limit):
+        if word_re.search(line):
+            refs.append({"path": rel, "line": idx, "text": line.strip()[:160]})
+            if len(refs) >= 80:
+                return {"symbol": symbol, "references": refs, "truncated": True}
     return {"symbol": symbol, "references": refs}
 
 
@@ -178,6 +164,7 @@ class ShellManager:
         self._lock = threading.Lock()
 
     def run(self, command: str, background: str = "false") -> dict[str, Any]:
+        import subprocess
         bg = background.strip().lower() in {"true", "1", "yes"}
         argv = (
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
@@ -189,7 +176,7 @@ class ShellManager:
             text=True, encoding="utf-8", errors="replace",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        sid = uuid.uuid4().hex[:10]
+        sid = os.urandom(5).hex()
         entry: dict[str, Any] = {"proc": proc, "command": command, "output": [], "done": False, "exit_code": None}
 
         def _drain() -> None:

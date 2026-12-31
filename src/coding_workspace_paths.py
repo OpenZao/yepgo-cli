@@ -1,12 +1,18 @@
 """Path and size policy shared by workcopy creation, review and terminal observation."""
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import stat
-from base import is_reserved_path_name
 
 IGNORED = {".git", ".venv", "venv", "node_modules", "__pycache__", "dist", "build", ".next"}
 SECRET_SUFFIXES = {".pem", ".key", ".pfx", ".sqlite", ".sqlite3", ".db"}
 FILE_LIMIT = 1024 * 1024
+
+
+def is_reserved_path_name(name):
+    if os.name != "nt":
+        return False
+    check = getattr(os.path, "isreserved", None)
+    return check(name) if check else PureWindowsPath(name).is_reserved()
 
 
 def excluded(name):

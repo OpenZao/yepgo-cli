@@ -1,9 +1,6 @@
 """Shared ReAct agent execution engine for YepGo CLI and Desktop."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
-import hashlib
 from http.client import HTTPException
 import json
 import threading
@@ -13,7 +10,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request
 
-from .session import compact_messages_threshold, estimate_tokens
+from model_protocol import endpoint as _resolve_endpoint
+from .session import compact_messages_threshold, estimate_message_tokens, estimate_tokens
 from .tools_registry import PARALLEL_SAFE_READS, ToolRegistry
 from .transport import ConnectionPool, StreamTruncatedError, consume_stream_or_json, get_connection_pool, open_pooled_model
 
@@ -26,13 +24,11 @@ class AgentStopped(Exception):
     """Raised when the user explicitly cancels the running turn."""
 
 
-@dataclass
 class TurnResult:
-    answer: str
-    new_messages: list[dict[str, Any]]
-    usage: dict[str, Any]
-    events: list[dict[str, Any]] = field(default_factory=list)
-    compacted_history: list[dict[str, Any]] | None = None
+    def __init__(self, answer: str, new_messages: list[dict[str, Any]], usage: dict[str, Any],
+                 events: list[dict[str, Any]], compacted_history: list[dict[str, Any]] | None = None) -> None:
+        self.answer, self.new_messages, self.usage = answer, new_messages, usage
+        self.events, self.compacted_history = events, compacted_history
 
 
 def _is_context_overflow(exc: HTTPError) -> bool:
@@ -46,16 +42,6 @@ def _is_context_overflow(exc: HTTPError) -> bool:
         "context_length_exceeded", "context_window_exceeded", "maximum context length",
         "prompt is too long", "prompt too long", "exceeds the context window", "input is too long",
     ))
-
-
-def _resolve_endpoint(base_url: str) -> str:
-    base = base_url.rstrip("/")
-    parsed = urlsplit(base)
-    if parsed.path.endswith(("/chat/completions", "/messages", "/responses")):
-        return base
-    if base == "https://api.deepseek.com/anthropic":
-        return base + "/v1/messages"
-    return base + ("/messages" if parsed.hostname == "api.anthropic.com" else "/chat/completions")
 
 
 def _extract_cached(usage: dict[str, Any]) -> int | None:
@@ -104,7 +90,7 @@ class AgentEngine:
         request_hook: Callable[[dict[str, Any]], None] | None = None,
         before_http: Callable[[Request, float], Any] | None = None,
     ) -> TurnResult:
-        endpoint = _resolve_endpoint(base_url)
+        endpoint = _resolve_endpoint(base_url.rstrip("/"))
         host = urlsplit(endpoint).hostname or ""
         timeout = 180.0 if host in {"127.0.0.1", "localhost", "::1"} or registry.static_tools else 60.0
         headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -132,29 +118,27 @@ class AgentEngine:
             "compacted_prefix": base_messages[1:] if compacted else None,
         }
         messages: list[dict[str, Any]] = [*base_messages, {"role": "user", "content": user_content}]
+        est = [0, 0]  # estimated tokens and message count already counted; reset whenever history is rewritten
 
         def _compact_on_overflow() -> bool:
             start = turn_state["start_idx"]
-            prefix = messages[:start]
             current = messages[start:]
             for keep in (2, 1):
-                comp_prefix, did_prefix = compact_messages_threshold(prefix, force=True, keep_recent_groups=keep)
-                if did_prefix:
-                    messages[:] = [*comp_prefix, *current]
-                    turn_state["start_idx"] = len(comp_prefix)
-                    turn_state["compacted_prefix"] = list(comp_prefix[1:])
-                    if on_compacted:
-                        on_compacted()
-                    return True
-            comp_all, did_all = compact_messages_threshold(messages, force=True, keep_recent_groups=2)
-            if did_all:
-                messages[:] = comp_all
-                turn_state["start_idx"] = 1
-                turn_state["compacted_prefix"] = []
-                if on_compacted:
-                    on_compacted()
-                return True
-            return False
+                comp, did = compact_messages_threshold(messages[:start], force=True, keep_recent_groups=keep)
+                if did:
+                    new, new_start, prefix = [*comp, *current], len(comp), list(comp[1:])
+                    break
+            else:
+                comp, did = compact_messages_threshold(messages, force=True, keep_recent_groups=2)
+                if not did:
+                    return False
+                new, new_start, prefix = comp, 1, []
+            messages[:] = new
+            turn_state.update(start_idx=new_start, compacted_prefix=prefix)
+            est[:] = [0, 0]
+            if on_compacted:
+                on_compacted()
+            return True
 
         total_in = total_out = total_cached = 0
         cached_known = True
@@ -162,8 +146,9 @@ class AgentEngine:
         reused_count = 0
         first_ttft: float | None = None
         events: list[dict[str, Any]] = []
-        fail_counts: dict[bytes, int] = {}
-        read_counts: dict[bytes, int] = {}
+        fail_counts: dict[int, int] = {}
+        read_counts: dict[int, int] = {}
+        tool_tokens = estimate_tokens([], registry.static_tools)
 
         for round_idx in range(max_rounds):
             _check_cancel()
@@ -194,7 +179,10 @@ class AgentEngine:
 
             body = _compact_json(payload)
             if on_event:
-                on_event("request", {"round": round_idx + 1, "model": model, "estimate": estimate_tokens(messages, payload.get("tools"))})
+                est[0] += sum(estimate_message_tokens(m) for m in messages[est[1]:])
+                est[1] = len(messages)
+                on_event("request", {"round": round_idx + 1, "model": model,
+                                     "estimate": est[0] + (tool_tokens if "tools" in payload else 0)})
 
             msg, usage = self._call_model(
                 endpoint=endpoint,
@@ -403,6 +391,7 @@ class AgentEngine:
                     call_id=str(tc_item.get("id") or ""),
                 )
 
+            from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=min(4, len(parallel_prefix))) as ex:
                 futs = {idx: ex.submit(_run_one, tool_calls[idx]) for idx in parallel_prefix}
                 for idx, fut in futs.items():
@@ -445,15 +434,15 @@ class AgentEngine:
         name: str,
         raw_args: str,
         raw_out: str,
-        fail_counts: dict[bytes, int],
-        read_counts: dict[bytes, int],
+        fail_counts: dict[int, int],
+        read_counts: dict[int, int],
     ) -> None:
         try:
             data = json.loads(raw_out)
         except ValueError:
             data = None
         failed = isinstance(data, dict) and bool(data.get("error") or data.get("denied") or data.get("ok") is False)
-        sig = hashlib.sha256(f"{name}\n{raw_args}\n{raw_out[:500]}".encode("utf-8", "replace")).digest()
+        sig = hash((name, raw_args, raw_out[:500]))
         if failed:
             fail_counts[sig] = fail_counts.get(sig, 0) + 1
             if fail_counts[sig] >= 3:

@@ -12,27 +12,23 @@ from yepgo_session import clean, usage_line
 
 
 def _redact_message(msg, key):
+    # Tool calls and replies are redacted by the engine; user-typed content still needs the key scrubbed.
+    content = msg.get("content")
     if not key:
         return msg
-    out = dict(msg)
-    content = out.get("content")
     if isinstance(content, str):
-        out["content"] = content.replace(key, "[redacted]")
-    elif isinstance(content, list):
-        out["content"] = [
-            {**p, "text": p["text"].replace(key, "[redacted]")} if isinstance(p, dict) and isinstance(p.get("text"), str) else p
-            for p in content
-        ]
-    if isinstance(out.get("tool_calls"), list):
-        cleaned_tcs = []
-        for tc in out["tool_calls"]:
-            fn = tc.get("function") or {}
-            args = fn.get("arguments")
-            if isinstance(args, str) and key in args:
-                tc = {**tc, "function": {**fn, "arguments": args.replace(key, "[redacted]")}}
-            cleaned_tcs.append(tc)
-        out["tool_calls"] = cleaned_tcs
-    return out
+        return {**msg, "content": content.replace(key, "[redacted]")}
+    if isinstance(content, list):
+        return {**msg, "content": [{**p, "text": p["text"].replace(key, "[redacted]")}
+                                   if isinstance(p, dict) and isinstance(p.get("text"), str) else p for p in content]}
+    return msg
+
+
+def _choice(question, text):
+    choices = question["options"]
+    if text.isdecimal() and len(text) <= 2 and 1 <= int(text) <= len(choices):
+        return choices[int(text) - 1]
+    return text
 
 
 class Turn:
@@ -42,10 +38,7 @@ class Turn:
         self.pending = queue.SimpleQueue()
         self.cancelled = threading.Event()
         self.done = threading.Event()
-        self.service = self.state = self.stream = None
         self.question_id = self.last_usage = None
-        self.last_tool = None
-        self.start_index = len(dialogue.history)
         self.sent = set()
         self.changes = None
         self._core_runtime = None
@@ -70,40 +63,28 @@ class Turn:
 
     def handle_core_event(self, kind, payload):
         if kind == "usage":
-            stats = {
-                "total_input": payload.get("total_input"),
-                "total_output": payload.get("total_output"),
-                "total_cached_input": payload.get("total_cached_input"),
-                "input": payload.get("input"),
-                "output": payload.get("output"),
-                "estimate": payload.get("estimate"),
-                "context_window": model_context_window(self.dialogue.model),
-            }
-            if stats != self.last_usage and any(v is not None for v in stats.values()):
+            stats = {key: payload.get(key) for key in ("total_input", "total_output", "total_cached_input",
+                                                       "input", "output", "estimate")}
+            stats["context_window"] = model_context_window(self.dialogue.model)
+            if stats != self.last_usage:
                 self.last_usage = stats
                 self.updates.put(("usage", stats))
-        elif kind == "tool_start":
+        elif kind in ("tool_start", "tool_end"):
             label = clean(payload.get("name", ""))[:100]
             target = clean(payload.get("target", ""))[:140]
-            self._core_events.append({"kind": "tool", "label": label, "phase": "running", "detail": target})
-            self.updates.put(("line", f"执行中  {label}  {target}".rstrip()))
-        elif kind == "tool_end":
-            label = clean(payload.get("name", ""))[:100]
-            target = clean(payload.get("target", ""))[:140]
-            phase = payload.get("phase", "done")
+            phase = payload.get("phase", "done") if kind == "tool_end" else "running"
             self._core_events.append({"kind": "tool", "label": label, "phase": phase, "detail": target})
-            cn_phase = {"done": "完成", "failed": "失败", "waiting": "等待回答", "interrupted": "已中断"}.get(phase, phase)
-            self.updates.put(("line", f"{cn_phase}  {label}  {target}".rstrip()))
+            title = {"running": "执行中", "done": "完成", "failed": "失败", "waiting": "等待回答",
+                     "interrupted": "已中断"}.get(phase, phase)
+            self.updates.put(("line", f"{title}  {label}  {target}".rstrip()))
 
     def ask_core(self, question, options):
         qid = uuid4().hex[:12]
-        opts = [str(o) for o in options]
         with self._q_lock:
-            self._q_active = qid
-            self._q_reply = None
+            self._q_active, self._q_reply = qid, None
             self._q_event.clear()
         self.question_id = qid
-        self.updates.put(("question", {"id": qid, "text": question, "options": opts}))
+        self.updates.put(("question", {"id": qid, "text": question, "options": [str(o) for o in options]}))
         while not self._q_event.wait(0.05):
             if self.cancelled.is_set():
                 with self._q_lock:
@@ -111,11 +92,8 @@ class Turn:
                 from yepgo_core.engine import AgentStopped
                 raise AgentStopped()
         with self._q_lock:
-            ans = self._q_reply
-            self._q_active = None
-        if ans is None or ans == "":
-            return {"status": "skipped", "answer": ""}
-        return {"status": "answered", "answer": ans}
+            ans, self._q_active = self._q_reply, None
+        return {"status": "answered", "answer": ans} if ans else {"status": "skipped", "answer": ""}
 
     def drain_core_steer(self):
         steers = []
@@ -143,113 +121,28 @@ class Turn:
         else:
             dialogue.remember(new_msgs, dialogue.usage)
 
-    def attach(self, coding, state):
-        from chat_stream import ChatStream
-        from coding_user_question import attach
-        from yepgo_changes import Checkpoint
-
-        self.changes = Checkpoint(self.dialogue.project)
-        self.service, self.state = coding, state
-        self.stream = ChatStream(state["current_turn"]["id"])
-        attach(coding, state, self.stream)
-        coding.live = self
-        coding.check_stopped(state)
-        self.dialogue.tool_mode = state["current_turn"]["mode"]
-        caps = getattr(coding.bot, "capabilities", None)
-        if caps:
-            self.dialogue.skills = sorted(row["name"] for row in caps.skills(("coding", "")))
-
-    def inventory(self, options):
-        def names(items):
-            return [t["function"]["name"] for t in items]
-        self.dialogue.tools = names(options.get("tools", []))
-        catalog = options.get("tool_catalog")
-        if catalog:
-            def snapshot():
-                tools = catalog()
-                self.dialogue.loaded = names(tools)
-                return tools
-            options["tool_catalog"] = snapshot
-        else:
-            self.dialogue.loaded = self.dialogue.tools
-
-    def observe(self, state):
-        usage = state.get("usage") or {}
-        stats = {key: usage.get(key) for key in ("total_input", "total_output", "total_cached_input",
-                                                 "input", "output", "estimate", "context_window")}
-        if stats != self.last_usage and any(v is not None for v in stats.values()):
-            self.last_usage = stats
-            self.updates.put(("usage", stats))
-        question = state.get("question")
-        if question and question["id"] != self.question_id:
-            self.question_id = question["id"]
-            self.updates.put(("question", question))
-        if state.get("events"):
-            entry = state["events"][-1]
-            if entry["kind"] in ("tool", "command", "provider_tool"):
-                marker = (entry.get("seq"), entry.get("phase"), entry.get("label"))
-                if self.last_tool != marker:
-                    self.last_tool = marker
-                    label = clean(entry["label"])[:100]
-                    phase = entry.get("phase", "")
-                    phase = {"running": "执行中", "done": "完成", "failed": "失败",
-                             "waiting": "等待回答", "interrupted": "已中断"}.get(phase, phase)
-                    path = clean(entry.get("detail", ""))[:140] if entry["kind"] == "tool" else ""
-                    self.updates.put(("line", f"{phase}  {label}  {path}".rstrip()))
+    def _events(self):
+        return self._core_events
 
     def send(self, text):
         token = uuid4().hex
         self.sent.add(token)
         self.pending.put((token, text))
-        if self.service:
-            stream = self.service.subscription_streams.get(self.state["id"])
-            if stream:
-                stream.input_ready.set()
-
-    def drain_input(self, state, close):
-        receipts = state["current_turn"].setdefault("steer_receipts", {})
-        while not self.pending.empty():
-            token, text = self.pending.get()
-            receipts[token] = dict(prompt=text, delivery="pending", created_at=time.time())
-        if close:
-            for receipt in receipts.values():
-                if receipt["delivery"] in ("pending", "delivering"):
-                    receipt["delivery"] = "uncertain"
 
     def answer(self, question, text):
-        choices = question["options"]
-        if text.isdecimal() and len(text) <= 2 and 1 <= int(text) <= len(choices):
-            text = choices[int(text) - 1]
-        if self._core_runtime is not None:
-            with self._q_lock:
-                if self._q_active != question["id"]:
-                    return False
-                self._q_reply = text
-                self._q_event.set()
-            return True
-        with self.service.lock:
-            stream = self.service.subscription_streams.get(self.state["id"], self.stream)
-            return stream.coding_question.answer(question["id"], text, not text)
+        text = _choice(question, text)
+        with self._q_lock:
+            if self._q_active != question["id"]:
+                return False
+            self._q_reply = text
+            self._q_event.set()
+        return True
 
     def stop(self):
         self.cancelled.set()
         self._q_event.set()
         if self._core_runtime is not None:
             self._core_runtime.toolkit.close()
-            return
-        if not self.stream or self.done.is_set():
-            return
-        service, sid = self.service, self.state["id"]
-        service.stopping.add(sid)
-        for stream in (self.stream, service.subscription_streams.get(sid)):
-            if stream:
-                try:
-                    stream.stop()
-                except ValueError:
-                    pass
-                if question := getattr(stream, "coding_question", None):
-                    question.signal.set()
-        service.shells.cleanup(sid)
 
     def control(self, text):
         if text == "/stop":
@@ -260,8 +153,7 @@ class Turn:
             print("\n  " + ", ".join(map(clean, self.dialogue.loaded)))
         elif text in ("/tasks", "/agents"):
             print()
-            ev_list = self._core_events if self._core_runtime is not None else (self.state or {}).get("events", [])
-            for entry in ev_list[-16:]:
+            for entry in self._events()[-16:]:
                 label = clean(entry["label"])
                 if text == "/tasks" or "subagent" in label:
                     print("  " + clean(entry.get("phase", "")) + "  " + label)
@@ -270,28 +162,6 @@ class Turn:
         else:
             self.send(text)
             print("\n  补充已排队，等待模型接收。")
-
-    def finish(self, state, redact, key):
-        dialogue = self.dialogue
-        dialogue.usage = self.last_usage or {}
-        if self.changes.after:
-            dialogue.checkpoint = self.changes
-        receipts = state["current_turn"].get("steer_receipts", {})
-        delivered = {k for k, row in receipts.items() if row["delivery"] == "steered"}
-        if delivered:
-            self.updates.put(("line", f"已接收 {len(delivered)} 条补充指令。"))
-        if self.sent - delivered:
-            self.updates.put(("line", "有补充指令未送达，请在下一轮重新输入。"))
-        if state["status"] != "completed" or self.cancelled.is_set():
-            return
-        messages = []
-        for row in state["turns"][self.start_index:]:
-            if row["role"] in ("user", "assistant") and row.get("content"):
-                text = redact(row["content"])
-                if key:
-                    text = text.replace(key, "[redacted]")
-                messages.append({"role": row["role"], "content": text})
-        dialogue.remember(messages, dialogue.usage)
 
 
 def _monitor(turn):
@@ -360,7 +230,11 @@ def _monitor(turn):
 
 
 def run_interactive(dialogue, run, prompt, mode, route):
-    turn = Turn(dialogue)
+    if route.get("subscription_instance") or route.get("bot_factory") is not None:
+        from yepgo_run import desktop_module
+        turn = desktop_module().DesktopTurn(dialogue)
+    else:
+        turn = Turn(dialogue)
     dialogue.events = []
     dialogue.tools = dialogue.loaded = []
     result = {}

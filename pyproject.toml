@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yepgo-cli"
-version = "0.1.0"
+version = "0.2.0"
 description = "Ultra-lightweight, zero-dependency AI coding CLI agent in pure Python 3.12+ standard library."
 readme = "README.md"
 license = {text = "MIT"}
@@ -48,9 +48,7 @@ package-dir = {"" = "src"}
 packages = ["yepgo_core"]
 py-modules = [
     "amani_cli",
-    "base",
     "coding_workspace_paths",
-    "model_capabilities",
     "model_protocol",
     "yepgo_changes",
     "yepgo_commands",

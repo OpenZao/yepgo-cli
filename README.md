@@ -20,7 +20,7 @@
 
 ---
 
-**YepGo CLI** is a fast, auditable, **zero-dependency** terminal coding agent built strictly on the Python 3.12+ standard library (**22 files, ~5,300 LOC, ~76 KB zipped**). It is engineered from first principles for low latency, prompt-cache efficiency, and strict local safety—without shipping a heavyweight runtime or hundreds of transitive packages.
+**YepGo CLI** is a fast, auditable, **zero-dependency** terminal coding agent built strictly on the Python 3.12+ standard library (**20 files, ~4,300 LOC, ~63 KB zipped**). It is engineered from first principles for low latency, prompt-cache efficiency, and strict local safety—without shipping a heavyweight runtime or hundreds of transitive packages.
 
 ## Highlights
 
@@ -139,7 +139,7 @@ Measured on Windows 11 with Python 3.12 against DeepSeek Flash API (interleaved 
 
 ## Architecture (`src/yepgo_core/`)
 
-The core engine lives in 9 focused, stdlib-only modules (~2,550 LOC total):
+The core engine lives in 9 focused, stdlib-only modules (~2,500 LOC total):
 
 ```text
 src/
@@ -159,6 +159,8 @@ src/
     ├── prompt.py           # Lean frozen system prompt builder
     └── session.py          # WAL SQLite session store & threshold compactor
 ```
+
+> **v0.2.0**: desktop-only code was split out and startup imports were trimmed. In an interleaved local A/B against v0.1.0 on the same machine, `yepgo run` cold start (with one tool round) dropped from ~222 ms to ~153 ms (-31%) and `--help` from ~94 ms to ~69 ms, with identical behavior. Absolute timings vary with machine load.
 
 ## Running Tests
 

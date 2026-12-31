@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
-import sqlite3
 import threading
 import time
 from typing import Any
-from uuid import uuid4
 
 
 COMPACTION_PREFIX = "[Context Checkpoint Summary]"
@@ -191,11 +190,12 @@ class SessionStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self._lock = threading.Lock()
-        self._conn: sqlite3.Connection | None = None
+        self._conn = None
 
-    def _open(self) -> sqlite3.Connection:
+    def _open(self):
         if self._conn is not None:
             return self._conn
+        import sqlite3
         self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if self.db_path.resolve() != self.db_path or (self.db_path.exists() and self.db_path.stat().st_nlink != 1):
             raise ValueError("无法安全地打开会话历史数据库。")
@@ -211,7 +211,7 @@ class SessionStore:
         return conn
 
     def append(self, parent: str, messages: list[dict[str, Any]], usage: dict[str, Any], *, reset: bool = False, label: str = "") -> str:
-        node = uuid4().hex
+        node = os.urandom(16).hex()
         clean_msgs = [m for m in (sanitize_message(x) for x in messages) if m is not None]
         if not clean_msgs:
             return parent
@@ -277,6 +277,7 @@ class SessionStore:
     def close(self) -> None:
         with self._lock:
             if self._conn is not None:
+                import sqlite3
                 try:
                     self._conn.close()
                 except sqlite3.Error:
